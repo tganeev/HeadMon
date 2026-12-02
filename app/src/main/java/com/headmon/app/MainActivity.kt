@@ -8,8 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,6 +38,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private const val APP_VERSION = "8.6"
+
 // Перечисление для экранов
 enum class Screen { MENU, MONITORING, REPORTS, SETTINGS, LOGS }
 
@@ -67,55 +67,68 @@ fun AppNavigation() {
 
     when (currentScreen) {
         Screen.MENU -> {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .padding(32.dp)
             ) {
-                Text("HeadMon", style = MaterialTheme.typography.displayMedium)
-                Spacer(modifier = Modifier.height(48.dp))
-
-                Button(
-                    onClick = { showNameDialog = true },
+                Column(
                     modifier = Modifier
+                        .align(Alignment.Center)
                         .fillMaxWidth()
-                        .height(56.dp),
-                    enabled = hasPermission
+                        .padding(bottom = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("Запустить мониторинг", style = MaterialTheme.typography.titleMedium)
-                }
-                Spacer(modifier = Modifier.height(16.dp))
+                    Text("HeadMon", style = MaterialTheme.typography.displayMedium)
+                    Spacer(modifier = Modifier.height(48.dp))
 
-                Button(
-                    onClick = { currentScreen = Screen.REPORTS },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                ) {
-                    Text("Отчеты по пациентам", style = MaterialTheme.typography.titleMedium)
-                }
-                Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { showNameDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp),
+                        enabled = hasPermission
+                    ) {
+                        Text("Запустить мониторинг", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
 
-                Button(
-                    onClick = { currentScreen = Screen.SETTINGS },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                ) {
-                    Text("Настройки", style = MaterialTheme.typography.titleMedium)
-                }
-                Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { currentScreen = Screen.REPORTS },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Text("Отчеты по пациентам", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
 
-                Button(
-                    onClick = { currentScreen = Screen.LOGS },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                ) {
-                    Text("Логи", style = MaterialTheme.typography.titleMedium)
+                    Button(
+                        onClick = { currentScreen = Screen.SETTINGS },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Text("Настройки", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Button(
+                        onClick = { currentScreen = Screen.LOGS },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Text("Логи", style = MaterialTheme.typography.titleMedium)
+                    }
                 }
+
+                Text(
+                    text = "Версия $APP_VERSION",
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 

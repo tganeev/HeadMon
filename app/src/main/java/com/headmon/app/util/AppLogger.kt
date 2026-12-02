@@ -10,11 +10,20 @@ import java.util.Locale
 object AppLogger {
     private const val TAG = "HeadMonApp"
     private const val LOG_FILE_NAME = "headmon_logs.txt"
-    private val dateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
+    private val dateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     private val logBuffer = mutableListOf<String>()
-    private const val MAX_LOGS = 1000
+    private const val MAX_LOGS = 5000
     private var logFile: File? = null
+
+    @Volatile
+    private var verboseEnabled = false
+
+    fun setVerbose(enabled: Boolean) {
+        verboseEnabled = enabled
+    }
+
+    fun isVerbose(): Boolean = verboseEnabled
 
     fun init(context: Context) {
         logFile = File(context.filesDir, LOG_FILE_NAME)
@@ -41,6 +50,10 @@ object AppLogger {
             }
             saveToFile()
         }
+    }
+
+    fun logVerbose(tag: String, message: String) {
+        if (verboseEnabled) log(tag, message)
     }
 
     private fun saveToFile() {

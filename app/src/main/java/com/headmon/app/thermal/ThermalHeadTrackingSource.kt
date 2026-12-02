@@ -14,7 +14,9 @@ import java.util.concurrent.TimeUnit
 sealed interface ThermalTrackingEvent {
     data class Pose(
         val pose: HeadPoseFrame,
-        val metrics: ThermalMetrics
+        val metrics: ThermalMetrics,
+        val raw: ThermalMetrics,
+        val diagnostics: ThermalDiagnostics
     ) : ThermalTrackingEvent
 
     data object NoHead : ThermalTrackingEvent
@@ -38,7 +40,7 @@ sealed interface ThermalTrackingEvent {
  */
 class ThermalHeadTrackingSource(
     context: Context,
-    private val analyzer: ThermalFrameAnalyzer = ThermalFrameAnalyzer(),
+    private val analyzer: ThermalFrameProcessor = ThermalFrameAnalyzer(),
     private var previewView: IAspectRatio? = null,
     private val onEvent: ((ThermalTrackingEvent) -> Unit)? = null
 ) : HeadTrackingSource {
@@ -85,7 +87,14 @@ class ThermalHeadTrackingSource(
                                     source = HeadPoseFrame.Source.THERMAL
                                 )
                                 listener?.invoke(pose)
-                                onEvent?.invoke(ThermalTrackingEvent.Pose(pose, metrics))
+                                onEvent?.invoke(
+                                    ThermalTrackingEvent.Pose(
+                                        pose = pose,
+                                        metrics = metrics,
+                                        raw = result.raw,
+                                        diagnostics = result.diagnostics
+                                    )
+                                )
                             }
 
                             ThermalAnalysisResult.NoHead -> {
@@ -156,6 +165,10 @@ class ThermalHeadTrackingSource(
         released = true
         controller.release()
         analysisExecutor.shutdownNow()
+        Thread {
+            analysisExecutor.awaitTermination(2, TimeUnit.SECONDS)
+            analyzer.close()
+        }.apply { isDaemon = true }.start()
         listener = null
     }
 }

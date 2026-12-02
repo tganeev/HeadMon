@@ -15,8 +15,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.headmon.app.thermal.ThermalCameraController
+import com.headmon.app.thermal.ThermalConfig
 import com.headmon.app.thermal.ThermalFrameAnalyzer
+import com.headmon.app.thermal.ThermalFrameProcessor
 import com.headmon.app.thermal.ThermalHeadTrackingSource
+import com.headmon.app.thermal.ThermalMlFrameAnalyzer
 import com.headmon.app.thermal.ThermalTrackingEvent
 import com.headmon.app.util.AppLogger
 import com.jiangdg.ausbc.widget.AspectRatioTextureView
@@ -59,9 +62,21 @@ class ThermalPreviewActivity : AppCompatActivity() {
 
         buildUi()
 
+        val prefs = getSharedPreferences("headmon_prefs", MODE_PRIVATE)
+        val config = ThermalConfig.from(prefs)
+        val analyzer: ThermalFrameProcessor = when (config.analysisMethod) {
+            ThermalConfig.AnalysisMethod.CV -> ThermalFrameAnalyzer(config = config)
+            ThermalConfig.AnalysisMethod.ML -> runCatching {
+                ThermalMlFrameAnalyzer(this, config)
+            }.getOrElse { error ->
+                AppLogger.log("THERMAL_ML", "Preview ML init failed, fallback to CV: ${error.message}")
+                ThermalFrameAnalyzer(config = config)
+            }
+        }
+
         source = ThermalHeadTrackingSource(
             context = this,
-            analyzer = ThermalFrameAnalyzer(),
+            analyzer = analyzer,
             previewView = cameraView
         ) { event ->
             renderEvent(event)
@@ -218,10 +233,12 @@ class ThermalPreviewActivity : AppCompatActivity() {
         val box = m.bbox
         return String.format(
             Locale.US,
-            "Голова: yaw=%.1f°  pitch=%.1f°  roll=%.1f°\n" +
+            "Метод: %s\n" +
+                "Голова: yaw=%.1f°  pitch=%.1f°  roll=%.1f°\n" +
                 "Смещение: dx=%.3f  dy=%.3f\n" +
                 "Confidence: %.2f  Area: %.3f\n" +
                 "BBox: [%d,%d]-[%d,%d]  mean=%.1f  thr=%.1f",
+            event.diagnostics.analysisMethod,
             m.yawDeg,
             m.pitchDeg,
             m.rollDeg,

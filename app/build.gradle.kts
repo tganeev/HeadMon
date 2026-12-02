@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "1.0"
+        versionName = "8.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -57,6 +57,9 @@ dependencies {
 
     // MediaPipe
     implementation("com.google.mediapipe:tasks-vision:0.10.21")
+
+    // TensorFlow Lite (тепловой ML-детектор)
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 
     // Room
     val roomVersion = "2.6.1"

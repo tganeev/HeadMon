@@ -1,6 +1,7 @@
 package com.headmon.app.thermal
 
 import com.headmon.app.util.AppLogger
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.atan2
@@ -32,8 +33,35 @@ data class ThermalMetrics(
     val threshold: Float
 )
 
+data class ThermalDiagnostics(
+    val frameIndex: Int,
+    val frameWidth: Int,
+    val frameHeight: Int,
+    val rawYawDeg: Float,
+    val rawPitchDeg: Float,
+    val rawRollDeg: Float,
+    val rawDxNorm: Float,
+    val rawDyNorm: Float,
+    val blobScore: Float,
+    val blobPixels: Int,
+    val areaPct: Float,
+    val bbox: ThermalBoundingBox,
+    val aspectRatio: Float,
+    val fillRatio: Float,
+    val ffcActive: Boolean,
+    val skipFrames: Int,
+    val missedFrames: Int,
+    val analysisMethod: ThermalConfig.AnalysisMethod,
+    val mlScore: Float?
+)
+
 sealed interface ThermalAnalysisResult {
-    data class Detected(val metrics: ThermalMetrics) : ThermalAnalysisResult
+    data class Detected(
+        val metrics: ThermalMetrics,
+        val raw: ThermalMetrics,
+        val diagnostics: ThermalDiagnostics
+    ) : ThermalAnalysisResult
+
     data object NoHead : ThermalAnalysisResult
     data object Ffc : ThermalAnalysisResult
     data class Error(val message: String) : ThermalAnalysisResult
@@ -49,16 +77,12 @@ sealed interface ThermalAnalysisResult {
  *  4. центр, bounding box, ориентация и угловые прокси;
  *  5. сглаживание.
  *
- * OpenCV на этом этапе не используется — алгоритм намеренно простой,
- * чтобы проверить работу камеры и оценить качество на реальных кадрах.
+ * Все параметры пайплайна задаются через [ThermalConfig].
  */
 class ThermalFrameAnalyzer(
     private val targetWidth: Int = 160,
-    private val horizontalFovDeg: Float = 50f,
-    private val ffcMeanJump: Float = 10f,
-    private val ffcSkipFrames: Int = 5,
-    private val smoothingAlpha: Float = 0.35f
-) {
+    private val config: ThermalConfig = ThermalConfig()
+) : ThermalFrameProcessor {
     private class GrayFrame(
         val width: Int,
         val height: Int,
@@ -86,6 +110,13 @@ class ThermalFrameAnalyzer(
         val score: Float
     )
 
+    private data class FfcInfo(
+        val meanJump: Float,
+        val absDiffMean: Float,
+        val absDiffStd: Float,
+        val reason: String
+    )
+
     private var emaMean = -1f
     private var emaStd = 0f
 
@@ -95,32 +126,50 @@ class ThermalFrameAnalyzer(
 
     private var skipFrames = 0
     private var missedFrames = 0
+    private var frameIndex = 0
 
-    private var hasSmoothing = false
-    private var smoothYaw = 0f
-    private var smoothPitch = 0f
-    private var smoothRoll = 0f
-    private var smoothDx = 0f
-    private var smoothDy = 0f
+    private val yawHistory = mutableListOf<Float>()
+    private val pitchHistory = mutableListOf<Float>()
+    private val rollHistory = mutableListOf<Float>()
+    private val dxHistory = mutableListOf<Float>()
+    private val dyHistory = mutableListOf<Float>()
 
-    private var lastLogMs = 0L
+    private var lastCheckLogMs = 0L
 
-    fun analyze(frame: ThermalFrame): ThermalAnalysisResult {
+    private companion object {
+        const val MIN_VALID_MEAN = 10f
+        const val MAX_VALID_MEAN = 245f
+    }
+
+    override fun analyze(frame: ThermalFrame): ThermalAnalysisResult {
+        frameIndex++
         val gray = downsampleLuma(frame)
             ?: return ThermalAnalysisResult.Error("Некорректный размер NV21-кадра")
 
         val stats = computeStats(gray)
-        val ffcDetected = isFfc(gray, stats)
 
-        if (ffcDetected) {
+        if (skipFrames > 0) {
+            skipFrames--
+            storePrevious(gray)
+            updateEma(stats, hardReset = true)
+            return ThermalAnalysisResult.Ffc
+        }
+
+        val emaMeanBefore = emaMean
+        val ffc = isFfc(gray, stats)
+        if (ffc != null) {
             updateEma(stats, hardReset = true)
             storePrevious(gray)
-            skipFrames = ffcSkipFrames
-            resetSmoothing()
+            skipFrames = config.ffcSkipFrames
+            if (config.ffcResetSmoothing) resetSmoothing()
             AppLogger.log(
                 "THERMAL_FFC",
-                "FFC detected: mean=${"%.1f".format(stats.mean)}, " +
-                    "emaMean=${"%.1f".format(emaMean)}"
+                String.format(
+                    Locale.US,
+                    "FFC[%s]: mean=%.1f, emaMeanBefore=%.1f, meanJump=%.1f, absDiffMean=%.1f, absDiffStd=%.1f, skip=%d",
+                    ffc.reason, stats.mean, emaMeanBefore, ffc.meanJump, ffc.absDiffMean,
+                    ffc.absDiffStd, skipFrames
+                )
             )
             return ThermalAnalysisResult.Ffc
         }
@@ -128,39 +177,79 @@ class ThermalFrameAnalyzer(
         updateEma(stats, hardReset = false)
         storePrevious(gray)
 
-        if (skipFrames > 0) {
-            skipFrames--
-            return ThermalAnalysisResult.Ffc
-        }
-
         val blob = findBrightestBlob(gray, stats)
         if (blob == null) {
             missedFrames++
-            if (missedFrames >= 3) {
-                resetSmoothing()
-            }
+            if (missedFrames >= 3) resetSmoothing()
             return ThermalAnalysisResult.NoHead
         }
 
         missedFrames = 0
-        val metrics = buildMetrics(gray, blob, stats)
-        val smoothed = smooth(metrics)
+        val raw = buildMetrics(gray, blob, stats)
+        if (raw.confidence < config.minConfidence) {
+            AppLogger.logVerbose(
+                "THERMAL_BAD_FRAME",
+                String.format(
+                    Locale.US,
+                    "frame=%d, conf=%.2f < min=%.2f, area=%.3f",
+                    frameIndex, raw.confidence, config.minConfidence, raw.areaRatio
+                )
+            )
+            return ThermalAnalysisResult.NoHead
+        }
+
+        val smoothed = smooth(raw)
+        val bboxArea = raw.bbox.width * raw.bbox.height
+        val diagnostics = ThermalDiagnostics(
+            frameIndex = frameIndex,
+            frameWidth = gray.width,
+            frameHeight = gray.height,
+            rawYawDeg = raw.yawDeg,
+            rawPitchDeg = raw.pitchDeg,
+            rawRollDeg = raw.rollDeg,
+            rawDxNorm = raw.dxNorm,
+            rawDyNorm = raw.dyNorm,
+            blobScore = blob.score,
+            blobPixels = blob.count,
+            areaPct = raw.areaRatio * 100f,
+            bbox = raw.bbox,
+            aspectRatio = aspectRatio(raw.bbox),
+            fillRatio = if (bboxArea > 0) blob.count.toFloat() / bboxArea else 0f,
+            ffcActive = false,
+            skipFrames = skipFrames,
+            missedFrames = missedFrames,
+            analysisMethod = ThermalConfig.AnalysisMethod.CV,
+            mlScore = null
+        )
 
         val now = System.currentTimeMillis()
-        if (now - lastLogMs > 2_000) {
-            lastLogMs = now
+        if (now - lastCheckLogMs > 2_000) {
+            lastCheckLogMs = now
             AppLogger.log(
-                "THERMAL_DETECT",
-                "yaw=${"%.1f".format(smoothed.yawDeg)}, pitch=${"%.1f".format(smoothed.pitchDeg)}, " +
-                    "roll=${"%.1f".format(smoothed.rollDeg)}, conf=${"%.2f".format(smoothed.confidence)}, " +
-                    "area=${"%.3f".format(smoothed.areaRatio)}"
+                "THERMAL_CHECK",
+                String.format(
+                    Locale.US,
+                    "frame=%d, method=%s, raw=(%.1f,%.1f,%.1f), smooth=(%.1f,%.1f,%.1f), " +
+                        "dxdy=(%.3f,%.3f), area=%.1f%%, bbox=[%d,%d]-[%d,%d], asp=%.2f, fill=%.2f, " +
+                        "conf=%.2f, thr=%.1f, mean=%.1f, score=%.0f, blobPx=%d, missed=%d",
+                    diagnostics.frameIndex,
+                    diagnostics.analysisMethod,
+                    diagnostics.rawYawDeg, diagnostics.rawPitchDeg, diagnostics.rawRollDeg,
+                    smoothed.yawDeg, smoothed.pitchDeg, smoothed.rollDeg,
+                    smoothed.dxNorm, smoothed.dyNorm, diagnostics.areaPct,
+                    diagnostics.bbox.left, diagnostics.bbox.top,
+                    diagnostics.bbox.right, diagnostics.bbox.bottom,
+                    diagnostics.aspectRatio, diagnostics.fillRatio,
+                    smoothed.confidence, smoothed.threshold, smoothed.meanBrightness,
+                    diagnostics.blobScore, diagnostics.blobPixels, diagnostics.missedFrames
+                )
             )
         }
 
-        return ThermalAnalysisResult.Detected(smoothed)
+        return ThermalAnalysisResult.Detected(smoothed, raw, diagnostics)
     }
 
-    fun reset() {
+    override fun reset() {
         emaMean = -1f
         emaStd = 0f
         previousGray = null
@@ -168,6 +257,7 @@ class ThermalFrameAnalyzer(
         previousHeight = 0
         skipFrames = 0
         missedFrames = 0
+        frameIndex = 0
         resetSmoothing()
     }
 
@@ -215,18 +305,17 @@ class ThermalFrameAnalyzer(
         return FrameStats(mean, sqrt(variance).toFloat(), histogram)
     }
 
-    private fun isFfc(gray: GrayFrame, stats: FrameStats): Boolean {
+    private fun isFfc(gray: GrayFrame, stats: FrameStats): FfcInfo? {
         val prev = previousGray
-        if (emaMean < 0f || prev == null || prev.size != gray.pixels.size ||
+        if (emaMean < MIN_VALID_MEAN || stats.mean < MIN_VALID_MEAN ||
+            stats.mean > MAX_VALID_MEAN || prev == null || prev.size != gray.pixels.size ||
             previousWidth != gray.width || previousHeight != gray.height
         ) {
-            return false
+            return null
         }
 
         val meanJump = abs(stats.mean - emaMean)
-        if (meanJump <= ffcMeanJump) {
-            return false
-        }
+        if (meanJump <= config.ffcMeanJump) return null
 
         var absDiffSum = 0.0
         var absDiffSqSum = 0.0
@@ -243,11 +332,15 @@ class ThermalFrameAnalyzer(
         val absDiffStd = sqrt(absDiffVariance).toFloat()
 
         val uniformShift = absDiffMean > 5f && absDiffStd < max(3f, absDiffMean * 0.35f)
-        val largeUniformJump = meanJump > ffcMeanJump * 2f &&
+        val largeUniformJump = meanJump > config.ffcMeanJump * 2f &&
             absDiffMean > 8f &&
             absDiffStd < max(6f, absDiffMean * 0.6f)
 
-        return uniformShift || largeUniformJump
+        return when {
+            uniformShift -> FfcInfo(meanJump, absDiffMean, absDiffStd, "uniformShift")
+            largeUniformJump -> FfcInfo(meanJump, absDiffMean, absDiffStd, "largeUniformJump")
+            else -> null
+        }
     }
 
     private fun updateEma(stats: FrameStats, hardReset: Boolean) {
@@ -277,10 +370,12 @@ class ThermalFrameAnalyzer(
 
         val visited = BooleanArray(total)
         val stack = IntArray(total)
-        val minArea = max(12, total / 1_500)
-        val maxArea = (total * 0.7f).toInt()
+        val minArea = max(12, (total * config.minAreaPct / 100f).toInt())
+        val maxArea = (total * config.maxAreaPct / 100f).toInt().coerceIn(1, total)
 
         var best: Component? = null
+        val centerX = width / 2f
+        val centerY = height / 2f
 
         for (index in 0 until total) {
             if (visited[index]) continue
@@ -351,13 +446,26 @@ class ThermalFrameAnalyzer(
                 }
             }
 
-            if (count < minArea || count > maxArea) {
-                continue
-            }
+            if (count < minArea || count > maxArea) continue
+
+            val bboxW = maxX - minX + 1
+            val bboxH = maxY - minY + 1
+            val fillRatio = count.toFloat() / (bboxW * bboxH)
+            val aspect = max(bboxW, bboxH).toFloat() / min(bboxW, bboxH)
+            if (fillRatio < config.minFillRatio || aspect > config.maxAspectRatio) continue
 
             val meanValue = sumValue.toFloat() / count
-            val score = count * (meanValue - threshold + 1f)
-            if (score <= 0f) continue
+            val contrastScore = meanValue - threshold + 1f
+            val score = when (config.blobSelectMode) {
+                ThermalConfig.BlobSelectMode.BRIGHTEST -> count * contrastScore
+                ThermalConfig.BlobSelectMode.LARGEST -> count.toFloat()
+                ThermalConfig.BlobSelectMode.NEAREST_CENTER -> {
+                    val cx = sumX.toFloat() / count
+                    val cy = sumY.toFloat() / count
+                    -sqrt((cx - centerX) * (cx - centerX) + (cy - centerY) * (cy - centerY))
+                }
+            }
+            if (config.blobSelectMode == ThermalConfig.BlobSelectMode.BRIGHTEST && score <= 0f) continue
 
             val component = Component(
                 count = count,
@@ -398,12 +506,12 @@ class ThermalFrameAnalyzer(
         val mu02 = component.sumYY.toFloat() / component.count - cy * cy
         val mu11 = component.sumXY.toFloat() / component.count - cx * cy
         val rollRad = 0.5 * atan2(2.0 * mu11.toDouble(), (mu20 - mu02).toDouble())
-        val rollDeg = Math.toDegrees(rollRad).toFloat()
+        val rollDeg = normalizeRoll(Math.toDegrees(rollRad).toFloat())
 
         val dxNorm = cx / width - 0.5f
         val dyNorm = cy / height - 0.5f
 
-        val hfovRad = Math.toRadians(horizontalFovDeg.toDouble())
+        val hfovRad = Math.toRadians(config.horizontalFovDeg.toDouble())
         val vfovRad = 2.0 * atan(tan(hfovRad / 2.0) * height / width)
         val yawDeg = Math.toDegrees(
             atan(dxNorm * 2.0 * tan(hfovRad / 2.0))
@@ -415,7 +523,8 @@ class ThermalFrameAnalyzer(
         val areaRatio = component.count.toFloat() / total
         val threshold = computeThreshold(stats, total)
         val contrastScore = ((meanValue - threshold) / 30f).coerceIn(0f, 1f)
-        val areaScore = (component.count / (total * 0.02f)).coerceIn(0f, 1f)
+        val areaScore = (component.count.toFloat() / (total * config.confidenceRefAreaPct / 100f))
+            .coerceIn(0f, 1f)
         val confidence = (0.4f * contrastScore + 0.6f * areaScore).coerceIn(0f, 1f)
 
         return ThermalMetrics(
@@ -438,49 +547,115 @@ class ThermalFrameAnalyzer(
     }
 
     private fun smooth(metrics: ThermalMetrics): ThermalMetrics {
-        if (!hasSmoothing) {
-            smoothYaw = metrics.yawDeg
-            smoothPitch = metrics.pitchDeg
-            smoothRoll = metrics.rollDeg
-            smoothDx = metrics.dxNorm
-            smoothDy = metrics.dyNorm
-            hasSmoothing = true
-        } else {
-            smoothYaw = smoothYaw + (metrics.yawDeg - smoothYaw) * smoothingAlpha
-            smoothPitch = smoothPitch + (metrics.pitchDeg - smoothPitch) * smoothingAlpha
-            smoothRoll = smoothRoll + (metrics.rollDeg - smoothRoll) * smoothingAlpha
-            smoothDx = smoothDx + (metrics.dxNorm - smoothDx) * smoothingAlpha
-            smoothDy = smoothDy + (metrics.dyNorm - smoothDy) * smoothingAlpha
-        }
+        if (config.smoothingMode == ThermalConfig.SmoothingMode.NONE) return metrics
 
         return metrics.copy(
-            yawDeg = smoothYaw,
-            pitchDeg = smoothPitch,
-            rollDeg = smoothRoll,
-            dxNorm = smoothDx,
-            dyNorm = smoothDy
+            yawDeg = smoothValue(metrics.yawDeg, yawHistory),
+            pitchDeg = smoothValue(metrics.pitchDeg, pitchHistory),
+            rollDeg = smoothRollValue(metrics.rollDeg, rollHistory),
+            dxNorm = smoothValue(metrics.dxNorm, dxHistory),
+            dyNorm = smoothValue(metrics.dyNorm, dyHistory)
         )
     }
 
+    private fun smoothValue(value: Float, history: MutableList<Float>): Float {
+        val result = when (config.smoothingMode) {
+            ThermalConfig.SmoothingMode.NONE -> value
+            ThermalConfig.SmoothingMode.EMA -> {
+                if (history.isEmpty()) value
+                else history.last() + (value - history.last()) * config.smoothingAlpha
+            }
+            ThermalConfig.SmoothingMode.AVERAGE -> {
+                history.add(value)
+                trimHistory(history)
+                history.average().toFloat()
+            }
+            ThermalConfig.SmoothingMode.MEDIAN -> {
+                history.add(value)
+                trimHistory(history)
+                history.sorted()[history.size / 2]
+            }
+        }
+        if (config.smoothingMode == ThermalConfig.SmoothingMode.EMA) {
+            history.add(result)
+            trimHistory(history)
+        }
+        return result
+    }
+
+    private fun smoothRollValue(value: Float, history: MutableList<Float>): Float {
+        val normalized = normalizeRoll(value)
+        if (config.smoothingMode == ThermalConfig.SmoothingMode.NONE) return normalized
+
+        val result = when (config.smoothingMode) {
+            ThermalConfig.SmoothingMode.NONE -> normalized
+            ThermalConfig.SmoothingMode.EMA -> {
+                val previous = history.lastOrNull()
+                if (previous == null) normalized
+                else previous + (unwrapRollNear(normalized, previous) - previous) * config.smoothingAlpha
+            }
+            ThermalConfig.SmoothingMode.AVERAGE -> {
+                history.add(unwrapRollNear(normalized, history.lastOrNull() ?: normalized))
+                trimHistory(history)
+                history.average().toFloat()
+            }
+            ThermalConfig.SmoothingMode.MEDIAN -> {
+                history.add(unwrapRollNear(normalized, history.lastOrNull() ?: normalized))
+                trimHistory(history)
+                history.sorted()[history.size / 2]
+            }
+        }
+        val normalizedResult = normalizeRoll(result)
+        if (config.smoothingMode == ThermalConfig.SmoothingMode.EMA) {
+            history.add(normalizedResult)
+            trimHistory(history)
+        }
+        return normalizedResult
+    }
+
+    private fun unwrapRollNear(value: Float, reference: Float): Float {
+        var result = value
+        while (result - reference > 90f) result -= 180f
+        while (result - reference < -90f) result += 180f
+        return result
+    }
+
+    private fun normalizeRoll(degrees: Float): Float {
+        var result = degrees
+        while (result >= 90f) result -= 180f
+        while (result < -90f) result += 180f
+        return result
+    }
+
+    private fun aspectRatio(bbox: ThermalBoundingBox): Float {
+        if (bbox.width <= 0 || bbox.height <= 0) return 0f
+        return max(bbox.width, bbox.height).toFloat() / min(bbox.width, bbox.height)
+    }
+
+    private fun trimHistory(history: MutableList<Float>) {
+        while (history.size > config.smoothingWindow.coerceAtLeast(1)) {
+            history.removeAt(0)
+        }
+    }
+
     private fun resetSmoothing() {
-        hasSmoothing = false
-        smoothYaw = 0f
-        smoothPitch = 0f
-        smoothRoll = 0f
-        smoothDx = 0f
-        smoothDy = 0f
+        yawHistory.clear()
+        pitchHistory.clear()
+        rollHistory.clear()
+        dxHistory.clear()
+        dyHistory.clear()
     }
 
     private fun computeThreshold(stats: FrameStats, total: Int): Float {
-        val percentile80 = percentile(stats.histogram, total, 0.80f).toFloat()
+        val percentileValue = percentile(stats.histogram, total, config.thresholdPercentile).toFloat()
         return max(
-            max(percentile80, stats.mean + stats.std * 0.8f),
-            stats.mean + 6f
+            max(percentileValue, stats.mean + stats.std * config.thresholdStdMult),
+            stats.mean + config.thresholdOffset
         ).coerceIn(1f, 250f)
     }
 
     private fun percentile(histogram: IntArray, total: Int, fraction: Float): Int {
-        val target = (total * fraction).toInt().coerceIn(0, total)
+        val target = (total * fraction.coerceIn(0f, 1f)).toInt().coerceIn(0, total)
         var cumulative = 0
         for (value in histogram.indices) {
             cumulative += histogram[value]

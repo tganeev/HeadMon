@@ -10,6 +10,9 @@
 .DS_Store
 /build
 /captures
+/key
+/app/release/
 .externalNativeBuild
 .cxx
 local.properties
+.aider*
