@@ -1,0 +1,17 @@
+project-root/
+├── presentation/
+│   ├── index.html
+│   ├── styles.css
+│   ├── script.js
+│   ├── diagrams/
+│   │   ├── class-diagram.svg
+│   │   ├── sequence-diagram.svg
+│   │   └── ...
+│   └── content/
+│       ├── introduction.md
+│       ├── architecture.md
+│       ├── modules.md
+│       ├── classes.md
+│       ├── interfaces.md
+│       ├── utils.md
+│       └── ...
