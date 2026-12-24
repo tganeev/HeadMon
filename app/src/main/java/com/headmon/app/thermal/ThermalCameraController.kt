@@ -49,6 +49,7 @@ class ThermalCameraController(
     }
 
     private var client: MultiCameraClient? = null
+    private val usbContext = UsbReceiverSafeContext(context.applicationContext ?: context)
     private val cameras = linkedMapOf<Int, MultiCameraClient.ICamera>()
     private var currentDeviceId: Int? = null
     private var previewView: IAspectRatio? = null
@@ -206,7 +207,7 @@ class ThermalCameraController(
         isRunning = true
         listener.onState(State.WAITING_FOR_DEVICE)
 
-        val newClient = MultiCameraClient(context, deviceCallback)
+        val newClient = MultiCameraClient(usbContext, deviceCallback)
         client = newClient
         newClient.register()
 
